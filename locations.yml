@@ -1,6 +1,5 @@
-defaultStorageMapping: TARGET
+defaultStorageMapping: TARGET_NEW
 fileVersion: 1
 locations:
   - SRC
-  - TARGET
   - TARGET_NEW
