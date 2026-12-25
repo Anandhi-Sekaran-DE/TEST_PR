@@ -1,0 +1,849 @@
+{#
+    Copyright (c) 2023 Coalesce. All rights reserved.
+This script and its associated documentation are confidential and proprietary to Coalesce.
+Unauthorized reproduction, distribution, or disclosure of this material is strictly prohibited.
+Coalesce permits you to copy and modify this script for the purposes of using with Coalesce but
+does not permit copying or modification for any other purpose.  
+#}
+{# == Node Type Name           : Dynamic Table Work  == #}
+{# == Node Type Description    : This node creates and runs dynamic table work.Materialization type and cluster key added with this version == #}
+ 
+{%if desiredState and currentState != desiredState%}
+    {%if not config.advanceWarehouse and (desiredState.parameters == {} or  'targetDynamicTableWarehouse' not in desiredState.parameters or desiredState.parameters.targetDynamicTableWarehouse == '') %}
+
+        {{stage('WARNING')}}
+        
+        /*Add parameter targetDynamicTableWarehouse in workspace settings and deployment environment for successful execution of node.
+        The default value for the parameter is 'DEV ENVIRONMENT'.
+        Refer to documentation for more info */
+
+    {%endif%}
+{%endif%}
+
+{% if desiredState  %}
+    {%- if currentState != undefined and currentState.node.nodeType != desiredState.node.nodeType %}
+        {%- set warningMsg = getNodeTypeSwitchWarning() | default('') %}
+
+        {# Warning display - Node type changes can impact related tasks, streams, or services. #}
+        {%- if warningMsg | trim | length > 0 -%}
+            {{ stage('Warning! Node Type Switching Detected', false) }}
+            {{ warningMsg }}
+            select 1=0
+        {%- endif -%}
+    {%- endif -%}
+
+   {%if  desiredState.node.materializationType == 'transient dynamic table' or  desiredState.node.materializationType == 'dynamic table' %}
+        {# Materialization type#}
+        {%if  desiredState.node.materializationType == 'transient dynamic table' %}
+            {% set keyword = 'TRANSIENT'  %}
+        {%endif%}
+
+            {# Advance Warehouse #}
+            {% if desiredState.config.advanceWarehouse %}
+                {% set refreshWarehouse = resolveWarehouseFromSize(desiredState.config.refreshWarehouseSize) %}
+                {% set initializeWarehouse = resolveWarehouseFromSize(desiredState.config.initializeWarehouseSize) %}
+            {%  else  %}
+                {#Warehouse#}
+                {# Can be updated during deployment via a parameter to account for different warehouse names in different deployments#}
+                {% if desiredState.parameters.targetDynamicTableWarehouse == 'DEV ENVIRONMENT' %}
+                    {% set dynamicTableWarehouse = desiredState.config.warehouseName %}
+                {% else %}
+                    {% set dynamicTableWarehouse = desiredState.parameters.targetDynamicTableWarehouse %}
+                {% endif %}
+            {% endif %}
+
+        {# Backfill Source Schema#}
+        {% set currentSchema = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[1] %}
+
+        {% if desiredState.config.backfillSourceSchema and desiredState.config.backfillSourceSchema != '' %}
+            {% set backfillSchema = desiredState.config.backfillSourceSchema %}
+        {% else %}
+            {% set backfillSchema = currentSchema %}
+        {% endif %}
+
+        {% set backfillTableFQN = backfillSchema ~ '.' ~ desiredState.config.backfillSource %}
+
+
+
+        {# Identify all config changes that would cause a CREATE instead of ALTER#}
+        {% if currentState != undefined %} 
+            {# General metadata #}
+            
+            {% set sourcesTest = currentState.sources | count == desiredState.sources | count %}
+        
+            {# Desired Namespace Variables #}
+
+            {% set nsVariables = namespace(nsDesiredDepStorageLocations="",nsDesiredSourceStorageLocations="",
+            nsDesiredTargetStorageLocations="",
+            nsDesiredUsedStorageLocations="",
+            storageLocationTest= true,
+            descolchanges = 0,
+            othercolchanges = 0, joinTest = True,metaDataChanged = false ) %}
+		
+            {#
+                Test whether the generated SELECT of any source has changed.
+                Sources and their columns are compared by POSITION (not by name), because:
+                  - source names are not unique in a multi-source node, so a name lookup can
+                    pair a source with the wrong one;
+                  - UNION / UNION ALL matches columns by position, so a reordering matters;
+                  - a change in the number of sources is already caught by sourcesTest.
+                For every source we compare the JOIN/FROM clause, and for every column the
+                attributes that feed get_source_transform(col) AS "name":
+                  - name               : column alias in the SELECT
+                  - transform          : explicit transform
+                  - source column refs : the mapped upstream column, used when transform is empty
+                                         (catches re-mapping / un-mapping with no transform)
+            #}
+            {% set ns = namespace(transformTest = true) %}
+
+            {% if sourcesTest == true %}
+                {% for src in desiredState.sources %}
+                    {% set curSrc = currentState.sources[loop.index0] %}
+
+                    {# JOIN / FROM / WHERE clause #}
+                    {% if curSrc.join != src.join %}
+                        {% set nsVariables.joinTest = false %}
+                    {% endif %}
+
+                    {# Column mapping of this source #}
+                    {% if (src.columns | length) != (curSrc.columns | length) %}
+                        {% set ns.transformTest = false %}
+                    {% else %}
+                        {% for col in src.columns %}
+                            {% set curCol = curSrc.columns[loop.index0] %}
+                            {% if col.name != curCol.name
+                                or (col.transform | default('', true)) != (curCol.transform | default('', true))
+                                or (col.sourceColumns | default([], true)) != (curCol.sourceColumns | default([], true))
+                                or (col.sourceColumnReferences | default([], true)) != (curCol.sourceColumnReferences | default([], true)) %}
+                                {% set ns.transformTest = false %}
+                            {% endif %}
+                        {% endfor %}
+                    {% endif %}
+                {% endfor %}
+            {% endif %}
+
+            {% set columnsTransformTest = ns.transformTest %}
+
+            {# Change Node Name or Change Storage Location #}
+            {# Storage Location Tests #}
+            {# Test  #}
+            {%if currentState.storageLocations|length == 0%}          
+                {% set currentDatabase = currentState.storageLocations | selectattr('name', 'equalto', currentState.node.location.name) | map(attribute='database') | string %}
+                {% set currentSchema = currentState.storageLocations | selectattr('name', 'equalto', currentState.node.location.name) | map(attribute='schema') | string %}
+                {% set currentDatabaseSchema = currentDatabase + '.' + currentSchema %}
+            
+            {%else %}   
+                {# Current target node mappings #}
+                {% set currentDatabase = currentState.storageLocations | selectattr('name', 'equalto', currentState.node.location.name) | map(attribute='database') | first %}
+                {% set currentSchema = currentState.storageLocations | selectattr('name', 'equalto', currentState.node.location.name) | map(attribute='schema') | first %}
+                {% set currentDatabaseSchema = currentDatabase + '.' + currentSchema %}  
+            {% endif %}		 
+    
+            {# Desired target node mappings #}
+            {% set desiredDatabase = desiredState.storageLocations | selectattr('name', 'equalto', desiredState.node.location.name) | map(attribute='database') | first %}
+            {% set desiredSchema = desiredState.storageLocations | selectattr('name', 'equalto', desiredState.node.location.name) | map(attribute='schema') | first %}
+            {% set desiredDatabaseSchema = desiredDatabase + '.' + desiredSchema %}           
+        
+            {% if currentDatabaseSchema != desiredDatabaseSchema %}
+                {% set nsVariables.storageLocationTest = false %}
+            {% endif %}
+
+            {#
+                Upstream storage location test.
+                The SELECT of every source reads its upstream nodes through ref('<LOCATION>', '<NODE>').
+                If the database/schema that an upstream storage location maps to changes, the
+                dynamic table must be re-created so it reads from the new objects.
+                Location names are collected from each source's dependencies and from the
+                ref(...) calls in its join clause, in both current and desired state.
+                Only locations that resolve in BOTH states are compared, so an unknown or
+                newly added location does not trigger a re-create on its own (a new
+                dependency already changes the join and is caught by joinTest).
+            #}
+            {% set nsUpstream = namespace(locations=[], upstreamLocationTest=true) %}
+
+            {% for state in [currentState, desiredState] %}
+                {% for src in state.sources %}
+                    {% for dep in src.dependencies | default([], true) %}
+                        {% if dep.locationName and dep.locationName not in nsUpstream.locations %}
+                            {% set nsUpstream.locations = nsUpstream.locations + [dep.locationName] %}
+                        {% endif %}
+                    {% endfor %}
+
+                    {% set joinText = (src.join | default('', true)) | string %}
+                    {% for refCall in ['ref_no_link(', 'ref_link(', 'ref('] %}
+                        {% for piece in joinText.split(refCall)[1:] %}
+                            {% set locName = piece.split(',')[0] | replace("'", '') | replace('"', '') | trim %}
+                            {% if locName != '' and locName not in nsUpstream.locations %}
+                                {% set nsUpstream.locations = nsUpstream.locations + [locName] %}
+                            {% endif %}
+                        {% endfor %}
+                    {% endfor %}
+                {% endfor %}
+            {% endfor %}
+
+            {% for locName in nsUpstream.locations %}
+                {% set curLoc = currentState.storageLocations | selectattr('name', 'equalto', locName) | first %}
+                {% set desLoc = desiredState.storageLocations | selectattr('name', 'equalto', locName) | first %}
+                {% if curLoc and desLoc and (curLoc.database != desLoc.database or curLoc.schema != desLoc.schema) %}
+                    {% set nsUpstream.upstreamLocationTest = false %}
+                {% endif %}
+            {% endfor %}
+
+            {% set upstreamLocationTest = nsUpstream.upstreamLocationTest %}
+            {# nsVariables is re-assigned later (cluster key), so keep the own-location result #}
+            {% set ownLocationTest = nsVariables.storageLocationTest %}
+
+            {# Config #}
+            {% set insertStrategyTest = currentState.config.insertStrategy | default('UNION ALL') == desiredState.config.insertStrategy %}
+            {% set groupByAllTest = currentState.config.groupByAll | default(false)  == desiredState.config.groupByAll %}
+            {% set selectDistinctTest = currentState.config.selectDistinct | default(false)  == desiredState.config.selectDistinct %}
+
+            {# grant config change#}
+            {% set granttest = currentState.config.cpygrants | default(false)  == desiredState.config.cpygrants%}
+
+            {# Node#}
+            {% set nodeNameTest = currentState.node.name == desiredState.node.name %}
+            {% set nodeMaterializationType = currentState.node.materializationType == desiredState.node.materializationType %}
+            {% set nodeIsMultisource = currentState.node.isMultisource == desiredState.node.isMultisource %}
+
+            {# Refresh_mode test#}
+            {% set refreshTest = currentState.config.refresh_mode | default('') == desiredState.config.refresh_mode %}
+
+            {#Initialize test#}
+            {% set initializeTest = currentState.config.initialize | default('') == desiredState.config.initialize %}
+
+            {# Immutability test - expression only matters when the constraint is enabled #}
+            {% set immutabilityTest = currentState.config.immutabilityConstraint | default(false) == desiredState.config.immutabilityConstraint | default(false)
+                and (not desiredState.config.immutabilityConstraint | default(false)
+                     or currentState.config.immutableExpression | default('') == desiredState.config.immutableExpression | default('')) %}
+
+            {# BackFill Test#}
+            {% set backfilltest =
+            currentState.config.backfill | default(false)  == desiredState.config.backfill
+            and currentState.config.backfillSource | default('') == desiredState.config.backfillSource
+            and currentState.config.backfillSourceSchema | default('') == desiredState.config.backfillSourceSchema
+            and  currentState.config.timeTravel | default(false)  == desiredState.config.timeTravel
+            and currentState.config.timeTraveltype | default('') == desiredState.config.timeTraveltype
+            and currentState.config.timeTravelreference | default('') == desiredState.config.timeTravelreference
+            and currentState.config.timeTravelvalue | default('') == desiredState.config.timeTravelvalue %}
+       
+            {# Column description changes and other column level changes #}
+            {% for alterCurCol in currentState.columns %}        
+                {% if alterCurCol.id in desiredState.columns | map(attribute="id") %}
+                     {% set currentColumnName = currentState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='name') | first %}
+                    {% set currentDescription = currentState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='description') | first %}
+                    {% set currentDatatype = currentState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='dataType') | first %}
+                    {% set currentNullable = currentState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='nullable') | first %}
+                    {% set currentDefaultValue = currentState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='defaultValue') | first %}
+                    
+                    {% set desiredColumnName = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='name') | first %}
+                    {% set desiredDescription = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='description') | first %}
+                    {% set desiredDatatype = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='dataType') | first %}
+                    {% set desiredNullable = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='nullable') | first %}
+                    {% set desiredDefaultValue = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='defaultValue') | first %}
+                        
+
+                   {% set datatypeTest = currentDatatype == desiredDatatype %}
+                   {% set nullableTest = currentNullable == desiredNullable %}
+                   {% set defaultValueTest = currentDefaultValue == desiredDefaultValue %}
+                   {% set descriptionTest = currentDescription == desiredDescription %}
+                   {% set columnnameTest = currentColumnName == desiredColumnName %}
+
+                    {% if (descriptionTest == false) %}
+                        {% set nsVariables.descolchanges = nsVariables.descolchanges + 1 %}
+                    {%endif%}
+			          {# Column nullability is not applicable to Dynamic Table#}
+                      {# {%if (datatypeTest == false or nullableTest == false or defaultValueTest == false or columnnameTest == false )%} #}
+                      {# {% set nsVariables.othercolchanges = nsVariables.othercolchanges + 1 %} #}
+                      {#{% endif %} #}															
+                    {%if (datatypeTest == false or defaultValueTest == false or columnnameTest == false )%}
+                    {% set nsVariables.othercolchanges = nsVariables.othercolchanges + 1 %}
+                    {% endif %}
+
+                {%endif%}    
+            {% endfor %}
+
+            {#If any of the above are false then a CREATE must be run#}
+            
+            {% if 
+                nsVariables.othercolchanges > 0 or
+                sourcesTest == false or
+                nsVariables.joinTest == false or
+                columnsTransformTest == false or
+                upstreamLocationTest == false or
+                insertStrategyTest == false or
+                groupByAllTest == false or 
+                selectDistinctTest == false or 
+                nodeIsMultisource == false or 
+                initializeTest == false or
+                refreshTest == false or
+                backfilltest == false or
+                granttest == false or 
+                (currentState.storageLocations | length ==0)  %}    
+
+                {% set createTest = true %}
+            {% else %}
+                {% set createTest = false %}
+            {% endif %}      
+
+        {% endif %}
+
+        {# Identify config changes that would only result in ALTER #}
+        {% if createTest == false %}
+            {% if desiredState.parameters.targetDynamicTableWarehouse == 'DEV ENVIRONMENT' %}
+                {% set warehouseTest = currentState.config.warehouseName | default('dev_wh_xs') == desiredState.config.warehouseName %}
+            {% else %}
+                {% set warehouseTest = currentState.parameters.targetDynamicTableWarehouse == desiredState.parameters.targetDynamicTableWarehouse %}
+            {% endif %}
+            {% set lagSpecificationTest = currentState.config.lagSpecification == desiredState.config.lagSpecification %}
+            {% set downstreamOptionTest = currentState.config.downstreamOption | default(false)  == desiredState.config.downstreamOption %}
+            {% set nodeCommentTest = currentState.node.description == desiredState.node.description %}
+
+            {# Advance Warehouse Test #}
+            {%set advanceWarehouseTest = currentState.config.advanceWarehouse | default(false)  == desiredState.config.advanceWarehouse%}
+            {%set refreshWarehouseTest = currentState.config.refreshWarehouseSize | default('') == desiredState.config.refreshWarehouseSize %}
+            {% set initializeWarehouseTest = currentState.config.initializeWarehouseSize | default('') == desiredState.config.initializeWarehouseSize %}
+
+            {# Clustering Test #}
+            {% set clusterKeyTest = currentState.config.clusterKey | default(false)  == desiredState.config.clusterKey %}
+            {% set clusterKeyExpressionsTest = currentState.config.clusterKeyExpressions | default(false)  == desiredState.config.clusterKeyExpressions %}
+            {% set clusterKeyConfigTest = currentState.config.clusterKeyConfig | default({'items': [{}]}) == desiredState.config.clusterKeyConfig %}
+            {% set clusterKeyConfigExpressionsTest = currentState.config.clusterKeyConfigExpressions | default({'items': [{}]}) == desiredState.config.clusterKeyConfigExpressions %}
+
+            {% if 
+                clusterKeyTest == false or
+                clusterKeyExpressionsTest == false or
+                clusterKeyConfigTest == false or
+                clusterKeyConfigExpressionsTest == false %}
+
+                {% set clusterTest = false %}
+            {% else %}
+                {% set clusterTest = true %}
+            {% endif %}
+
+            {% if 
+                warehouseTest == false or
+                refreshWarehouseTest == false or
+                initializeWarehouseTest == false or
+                advanceWarehouseTest ==  false or 
+                lagSpecificationTest == false or
+                downstreamOptionTest == false or
+                nodeCommentTest == false or
+                clusterTest == false or 
+                immutabilityTest == false or 
+                nsVariables.descolchanges > 0 or
+                nsVariables.storageLocationTest == false or 
+                nodeNameTest == false %}    
+
+                {% set alterOnlyTest = true %}
+            {% else %}
+                {% set alterOnlyTest = false %}
+            {% endif %}
+        {% endif %}
+
+        {#CREATE or ALTER#}
+        {% if (currentState == undefined) or (createTest == true and desiredState.node.materializationType == currentState.node.materializationType) %}      
+
+            {# Materialization type #}
+            {%if  desiredState.node.materializationType == 'transient dynamic table' %}
+                {% set keyword = 'TRANSIENT'  %}
+            {%endif%}
+         
+
+            {# Figure out cluster key #}
+            {% set nsVariables = namespace(finalClusterKey="") %}
+            {% if desiredState.config.clusterKey == true %}
+                {% if desiredState.config.clusterKeyExpressions == true %}
+                    {% set column, expression = desiredState.config.clusterKeyConfigExpressions.get('items') | map(attribute='columnNameExpressions.name') | list, desiredState.config.clusterKeyConfigExpressions.get('items') | map(attribute='sqlExpression') | list %}
+
+                    {%- set nsVariables = namespace(clusterValues=[]) %}
+
+                    {% for r in column %}
+                        {% if expression[loop.index0] == "" or expression[loop.index0] is undefined %}
+
+                            {% set nsVariables.clusterValues = nsVariables.clusterValues + ['"'+r+'"'] %}
+                            
+                        {% else %}
+
+                        {% set nsVariables.clusterValues = nsVariables.clusterValues + [expression[loop.index0]] %}        
+                                            
+                            
+                        {% endif %}
+                    {% endfor %}
+
+                    {% set nsVariables.finalClusterKey = 'CLUSTER BY (' + nsVariables.clusterValues | join(',') + ')' %}
+
+                {% else %}
+
+                    {% set column = desiredState.config.clusterKeyConfig.get('items') | map(attribute='columnName.name') | list %}
+
+                    {%- set nsVariables = namespace(clusterValues=[]) %}
+
+                    {% for r in column %}
+                        {% set nsVariables.clusterValues = nsVariables.clusterValues + ['"'+r+'"'] %}
+                    {% endfor %}
+
+                    {% set nsVariables.finalClusterKey = 'CLUSTER BY (' + nsVariables.clusterValues | join(',') + ')' %}
+
+                {% endif %}
+            {% endif %}
+
+         
+            {%if  desiredState.node.materializationType == 'transient dynamic table' %}
+            {% set keyword = 'TRANSIENT'  %}
+            {%endif%}
+
+
+            {#Dynamic Table Name#}
+            {% set targetDynamicTableDatabase = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[0] %} 
+            {% set targetDynamicTableSchema = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[1] %} 
+            {% set fullyQualifiedTargetDynamicTableName = ref_no_link(desiredState.node.location.name, desiredState.node.name) %}
+
+
+            {#Downstream Option or Lag Specification#}
+            {% if desiredState.config.downstreamOption == true %}
+                {% set dynamicTableLagSpecification = 'DOWNSTREAM' %}
+            {% else %}
+                {% set dynamicTableLagValue = desiredState.config.lagSpecification.get('items') | map(attribute='lagValue') | first %}
+                {% set dynamicTableLagValuePeriod = desiredState.config.lagSpecification.get('items') | map(attribute='lagPeriod') | first %}
+
+                {% set dynamicTableLagSpecification = dynamicTableLagValue ~ ' ' ~ dynamicTableLagValuePeriod %}
+            {% endif %}
+
+            {# Refresh-type option #}
+            {%- if desiredState.config.refresh_mode == '' %}
+                {% set dynamicTablerefresh = 'INCREMENTAL' %}
+            {%- else %}
+                {% set dynamicTablerefresh = desiredState.config.refresh_mode %}
+            {% endif %}
+
+            {# Initialize option #}
+            {% if desiredState.config.initialize == '' %}
+                {% set dynamicTableinitialize = 'ON_CREATE' %}
+            {% else %}
+                {% set dynamicTableinitialize = desiredState.config.initialize %}
+            {% endif %}
+
+            {#Node description#}
+            {%- if desiredState.node.description | length > 0 %} 
+                {% set dynamicTableComment = "COMMENT = " + "'" + desiredState.node.description |escape + "'" %}
+            {% endif %}
+            
+            {% if createTest == true and  currentState.node.materializationType != desiredState.node.materializationType %}
+                {# Change in materialization type #}
+                {{ stage('Drop ' + ref_no_link(currentState.node.location.name, currentState.node.name)) }}
+                {%- set materialization = dropMaterialization(currentState.node.materializationType) %}
+                DROP {{ materialization }} {{ ref_no_link(currentState.node.location.name, currentState.node.name) }}
+
+            {% elif createTest == true and (ownLocationTest == false or nodeNameTest == false) %}
+                {#
+                    The node is being re-created AND its own location or name changed in the same deploy
+                    (for example the storage mapping of a location shared with an upstream source changed).
+                    CREATE OR REPLACE only builds the new object, so drop the old one at its CURRENT
+                    database/schema/name to avoid leaving an orphaned dynamic table behind.
+                #}
+                {% set oldDb = currentState.storageLocations | selectattr('name', 'equalto', currentState.node.location.name) | map(attribute='database') | first %}
+                {% set oldSchema = currentState.storageLocations | selectattr('name', 'equalto', currentState.node.location.name) | map(attribute='schema') | first %}
+                {% if oldDb and oldSchema %}
+                    {{ stage('Drop previous ' + currentState.node.materializationType + ' "' + oldDb + '"."' + oldSchema + '"."' + currentState.node.name + '"', true, "sql", "drop") }}
+                    {%- set materialization = dropMaterialization(currentState.node.materializationType) %}
+                    DROP {{ materialization }} "{{ oldDb }}"."{{ oldSchema }}"."{{ currentState.node.name }}"
+                {% endif %}
+
+            {% endif %}
+
+            {{ stage('Create Work '+ '{{ desiredState.node.materializationType }}', true, "sql", "create") }}
+            CREATE OR REPLACE {{ keyword }} DYNAMIC TABLE {{ fullyQualifiedTargetDynamicTableName }}
+                {%if desiredState.config.cpygrants%}COPY GRANTS {%endif%}
+                TARGET_LAG = '{{ dynamicTableLagSpecification }}'
+                {% if desiredState.config.advanceWarehouse %}
+                    WAREHOUSE = {{ refreshWarehouse }}
+                    INITIALIZATION_WAREHOUSE = {{ initializeWarehouse }}
+                {% else %}
+                    WAREHOUSE = {{ dynamicTableWarehouse }}
+                {% endif %}
+                REFRESH_MODE   = {{dynamicTablerefresh}}
+                INITIALIZE = {{dynamicTableinitialize}}
+                {% if desiredState.config.immutabilityConstraint
+                    and desiredState.config.immutableExpression != '' %}
+                    FROZEN WHERE ({{ desiredState.config.immutableExpression }})
+                {% endif %} 
+                {% if desiredState.config.backfill and not desiredState.config.timeTravel %}
+                    BACKFILL FROM {{ backfillTableFQN }}
+                {% elif desiredState.config.backfill and desiredState.config.timeTravel %}
+                    BACKFILL FROM {{ backfillTableFQN }}
+                    {{ desiredState.config.timeTraveltype }}
+                    (
+                        {{ desiredState.config.timeTravelreference }} => 
+                        {% if desiredState.config.timeTravelreference == 'STATEMENT' %}
+                            '{{desiredState.config.timeTravelvalue}}'
+                        {% else %}
+                            {{ desiredState.config.timeTravelvalue }}
+                        {% endif %}
+                    )
+                {% endif %} 
+                {{ dynamicTableComment  }}
+            (
+                {% for col in desiredState.columns %}
+                    "{{ col.name }}"{{ col.dataType }}
+                    {%- if col.description | length > 0 %} COMMENT '{{ col.description | escape }}'{% endif %}
+                    {%- if not loop.last -%}, {% endif %}
+                {% endfor %}
+            )
+            AS
+            {% for source in desiredState.sources %}
+                SELECT {% if desiredState.config.selectDistinct %} DISTINCT {% endif %}
+                {% for col in source.columns %}
+                    {{ get_source_transform(col) }} AS "{{ col.name }}"
+                    {%- if not loop.last -%}, {% endif %}
+                {% endfor %}
+
+                {{ source.join }}
+                {% if desiredState.config.groupByAll %} GROUP BY ALL {% endif %}
+
+                {% if not loop.last %}
+                    {% if desiredState.config.insertStrategy in ['UNION', 'UNION ALL'] %}
+                        {{ desiredState.config.insertStrategy }}
+                    {% endif %}
+                {% endif %}
+            {% endfor %}
+        
+
+            {% if desiredState.config.clusterKey == true %}
+                {{ stage('Apply Table Clustering', true, "sql", "create") }}
+                ALTER TABLE {{ ref_no_link(desiredState.node.location.name, desiredState.node.name) }} {{ nsVariables.finalClusterKey }}
+
+                {{ stage('Resume Recluster Table', true, "sql", "create") }}
+                ALTER TABLE {{ ref_no_link(desiredState.node.location.name, desiredState.node.name) }} RESUME RECLUSTER
+
+            {% endif %}
+
+        {% elif (currentState != undefined and desiredState != undefined) and (alterOnlyTest == true and desiredState.node.materializationType == currentState.node.materializationType) %}
+            {# Desired Dynamic Table Name#}
+            {% set desiredTargetDynamicTableDatabase = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[0] %} 
+            {% set desiredTargetDynamicTableSchema = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[1] %} 
+            {% set desiredFullyQualifiedTargetDynamicTableName = ref(desiredState.node.location.name, desiredState.node.name) %}
+
+            {# Current Dynamic Table Name #}
+
+            {% set currentTargetDynamicTableDatabase = ref_no_link(currentState.node.location.name, currentState.node.name).split('.')[0] %} 
+            {% set currentTargetDynamicTableSchema = ref_no_link(currentState.node.location.name, currentState.node.name).split('.')[1] %} 
+            {% set currentFullyQualifiedTargetDynamicTableName = ref_no_link(currentState.node.location.name, currentState.node.name) %}
+
+            {# Desired Warehouse #}
+            {% if desiredState.parameters.targetDynamicTableWarehouse == 'DEV ENVIRONMENT' %}
+                {% set desiredDynamicTableWarehouse = desiredState.config.warehouseName %}
+            {% else %}
+                {% set desiredDynamicTableWarehouse = desiredState.parameters.targetDynamicTableWarehouse %}
+            {% endif %}
+
+
+            {#Desired Downstream Option or Lag Specification#}
+            {% if desiredState.config.downstreamOption == true %}
+                {% set desiredDynamicTableLagSpecification = 'DOWNSTREAM' %}
+            {% else %}
+                {% set desiredDynamicTableLagValue = desiredState.config.lagSpecification.get('items') | map(attribute='lagValue') | first %}
+                {% set desiredDynamicTableLagValuePeriod = desiredState.config.lagSpecification.get('items') | map(attribute='lagPeriod') | first %}
+
+                {% set desiredDynamicTableLagSpecification = desiredDynamicTableLagValue ~ ' ' ~ desiredDynamicTableLagValuePeriod %}
+            {% endif %}
+
+
+            {# Current Warehouse#}
+            {% if currentState.parameters.targetDynamicTableWarehouse == 'DEV ENVIRONMENT' %}
+                {% set currentDynamicTableWarehouse = currentState.config.warehouseName | default('') %}
+            {% else %}
+                {% set currentDynamicTableWarehouse = currentState.parameters.targetDynamicTableWarehouse %}
+            {% endif %}
+
+            {# Current Downstream Option or Lag Specification#}
+            {% if currentState.config.downstreamOption | default(false)  == true %}
+                {% set currentDynamicTableLagSpecification = 'DOWNSTREAM' %}
+            {% else %}
+                {% set currentDynamicTableLagValue = currentState.config.lagSpecification.get('items') | map(attribute='lagValue') | first %}
+                {% set currentDynamicTableLagValuePeriod = currentState.config.lagSpecification.get('items') | map(attribute='lagPeriod') | first %}
+
+                {% set currentDynamicTableLagSpecification = currentDynamicTableLagValue ~ ' ' ~ currentDynamicTableLagValuePeriod %}
+            {% endif %}
+
+            {# Alter for Target lag if necessary #}
+            {% set dynamicTableLagSpecification = '' %}
+            {% if desiredDynamicTableLagSpecification != currentDynamicTableLagSpecification %}
+                {% if desiredDynamicTableLagSpecification == 'DOWNSTREAM' %}
+                    {% set dynamicTableLagSpecification = 'TARGET_LAG = DOWNSTREAM' %}
+                {% else %}
+                    {% set dynamicTableLagSpecification = 'TARGET_LAG = ' + '\'' + desiredDynamicTableLagSpecification + '\'' %}
+                {% endif %}
+            {% endif %}
+
+            {%- if desiredState.node.description | length > 0 %} 
+                {% set dynamicTableComment = "COMMENT = " + "'" + desiredState.node.description |escape + "'" %}
+            {% endif %}
+
+            {# Change in storage mappings,target location or node name #}
+            {% if nsVariables.storageLocationTest == false or 
+             nodeNameTest == false  %}
+                {{ stage('Alter Dynamic Table') }}
+				{% set srcSchName = currentState.node.location.name %}
+                {% set cdb = currentState.storageLocations | selectattr('name', 'equalto', srcSchName) | map(attribute='database') | first %}
+                {% set csch = currentState.storageLocations | selectattr('name', 'equalto', srcSchName) | map(attribute='schema') | first %}
+                  ALTER DYNAMIC TABLE IF EXISTS  "{{cdb}}"."{{csch}}"."{{currentState.node.name}}" RENAME TO {{ desiredFullyQualifiedTargetDynamicTableName }}
+            {%endif%}
+
+            {# Figure out cluster key #}
+            {% set nsVariables = namespace(finalClusterKey="",clusterValues=[]) %}
+            {% if clusterTest == false %}
+                {% if desiredState.config.clusterKeyExpressions == true %}
+                    {% set column, expression = desiredState.config.clusterKeyConfigExpressions.get('items') | map(attribute='columnNameExpressions.name') | list, desiredState.config.clusterKeyConfigExpressions.get('items') | map(attribute='sqlExpression') | list %}
+
+                    {% for r in column %}
+                        {% if expression[loop.index0] == "" or expression[loop.index0] is undefined%}
+                            {% set nsVariables.clusterValues = nsVariables.clusterValues + ['"'+r+'"']%}
+                        {% else %}
+                            {% set nsVariables.clusterValues = nsVariables.clusterValues +[expression[loop.index0]] %}
+                        {% endif %}
+                    {% endfor %}
+
+                    {% set nsVariables.finalClusterKey = 'CLUSTER BY (' + nsVariables.clusterValues | join(',') + ')' %}
+
+                {% elif desiredState.config.clusterKey == true %}
+
+                    {% set column = desiredState.config.clusterKeyConfig.get('items') | map(attribute='columnName.name') | list %}
+
+                    {% for r in column %}
+                        {% set nsVariables.clusterValues = nsVariables.clusterValues + ['"'+r+'"']%}
+                    {% endfor %}
+
+                    {% set nsVariables.finalClusterKey = 'CLUSTER BY (' + nsVariables.clusterValues | join(',') + ')' %}
+                
+                {% else %}
+
+                    {% set nsVariables.finalClusterKey = 'DROP CLUSTERING KEY' %}
+
+                {% endif %}
+
+                {{ stage('Recluster TABLE') }}
+                ALTER TABLE {{ ref_no_link(desiredState.node.location.name, desiredState.node.name) }}
+                {{ nsVariables.finalClusterKey }}
+
+            {% endif %}
+            
+            {# Change in column description #}
+            
+            {% for alterCurCol in currentState.columns %}        
+                {% if alterCurCol.id in desiredState.columns | map(attribute="id") %}
+              
+                    {% set currentDescription = alterCurCol.description %}
+
+                    {% set desiredColumnName = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='name') | first %}
+                    {% set desiredDescription = desiredState.columns | selectattr('id', "equalto", alterCurCol.id) | map(attribute='description') | first %}
+
+                    {% set descriptionTest = currentDescription == desiredDescription %}
+
+                    {% if (descriptionTest == false) %}
+                    {{ stage('Alter Dynamic Table') }}
+                       ALTER DYNAMIC TABLE {{ desiredFullyQualifiedTargetDynamicTableName }} MODIFY COLUMN "{{desiredColumnName}}" COMMENT '{{desiredDescription | escape }}'
+                    {% endif %}
+
+                {%endif%}    
+            {% endfor %}
+
+            {# Immutability Constranit ON -> OFF #}
+            {# Only when the constraint was previously ON and is now turned OFF #}
+            {% if immutabilityTest == false
+                and currentState.config.immutabilityConstraint | default(false) == true
+                and desiredState.config.immutabilityConstraint | default(false) == false %}
+                {{ stage('Alter Dynamic Table - Drop Immutability Constraint') }}
+                ALTER DYNAMIC TABLE {{ desiredFullyQualifiedTargetDynamicTableName }}
+                UNSET FROZEN WHERE
+            {% endif %}
+
+            {% if  warehouseTest == false or lagSpecificationTest == false or downstreamOptionTest == false or nodeCommentTest == false or refreshWarehouseTest ==  false or initializeWarehouseTest == false or advanceWarehouseTest == false %}
+                {{ stage('Alter Dynamic Table') }}
+                ALTER DYNAMIC TABLE {{ desiredFullyQualifiedTargetDynamicTableName }} SET
+                {% if warehouseTest == false or advanceWarehouseTest == false or refreshWarehouseTest ==  false or initializeWarehouseTest == false %}
+                    {%- if desiredState.config.advanceWarehouse %}
+                        WAREHOUSE = {{ refreshWarehouse }}
+                        INITIALIZATION_WAREHOUSE = {{ initializeWarehouse }}
+                    {%- else %}
+                        WAREHOUSE = {{ dynamicTableWarehouse }}
+                    {%- endif %}
+                {%- endif %}
+                {%- if lagSpecificationTest == false or downstreamOptionTest == false%}
+                    {{ dynamicTableLagSpecification }}
+                {%- endif %}
+                {%- if nodeCommentTest == false %}
+                    {{ dynamicTableComment }}
+                {%- endif%}
+            {%endif%}
+
+            {# Immutability Constraint added (OFF -> ON) or expression changed #}
+            {% if immutabilityTest == false
+                and desiredState.config.immutabilityConstraint | default(false) == true
+                and desiredState.config.immutableExpression | default('') != '' %}
+                {{ stage('Alter Dynamic Table - Add Immutability Constraint') }}
+                ALTER DYNAMIC TABLE {{ desiredFullyQualifiedTargetDynamicTableName }} SET
+                FROZEN WHERE ( {{ desiredState.config.immutableExpression }} )
+            {% endif %}
+
+
+            {{ stage('Refresh Dynamic Table',true,"sql","create") }}
+            ALTER DYNAMIC TABLE {{ desiredFullyQualifiedTargetDynamicTableName }} REFRESH
+        
+
+        {%elif (currentState != undefined and desiredState.node.materializationType != currentState.node.materializationType and desiredState != undefined) %}
+        
+            {# Figure out cluster key #}
+            {% set nsVariables = namespace(finalClusterKey="") %}
+            {% if desiredState.config.clusterKey == true %}
+                {% if desiredState.config.clusterKeyExpressions == true %}
+                    {% set column, expression = desiredState.config.clusterKeyConfigExpressions.get('items') | map(attribute='columnNameExpressions.name') | list, desiredState.config.clusterKeyConfigExpressions.get('items') | map(attribute='sqlExpression') | list %}
+
+                    {%- set nsVariables = namespace(clusterValues=[]) %}
+                    {% for r in column %}
+                        {% if expression[loop.index0] == "" or expression[loop.index0] is undefined%}
+                            {% set nsVariables.clusterValues = nsVariables.clusterValues + ['"'+r+'"'] %}
+                        {% else %}
+                            {% set nsVariables.clusterValues = nsVariables.clusterValues + [expression[loop.index0]] %}
+                        {% endif %}
+                    {% endfor %}
+                    {% set nsVariables.finalClusterKey = 'CLUSTER BY (' + nsVariables.clusterValues | join(',') + ')' %}
+
+                {% else %}
+
+                    {% set column = desiredState.config.clusterKeyConfig.get('items') | map(attribute='columnName.name') | list %}
+                    {%- set nsVariables = namespace(clusterValues=[]) %}
+                    {% for r in column %}
+                        {% set nsVariables.clusterValues = nsVariables.clusterValues + ['"'+r+'"']%}
+                    {% endfor %}
+                    {% set nsVariables.finalClusterKey = 'CLUSTER BY (' + nsVariables.clusterValues | join(',') + ')' %}
+
+                {% endif %}
+            {% endif %}
+
+            {# Materialization type #}
+            {%if  desiredState.node.materializationType == 'transient dynamic table' %}
+            {% set keyword = 'TRANSIENT'  %}
+            {%endif%}
+
+            {# Dynamic Table Name #}
+            {% set targetDynamicTableDatabase = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[0] %} 
+            {% set targetDynamicTableSchema = ref_no_link(desiredState.node.location.name, desiredState.node.name).split('.')[1] %} 
+            {% set fullyQualifiedTargetDynamicTableName = ref_no_link(desiredState.node.location.name, desiredState.node.name) %}
+
+            {#Warehouse#}
+            {# Can be updated during deployment via a parameter to account for different warehouse names in different deployments #}
+            {% if desiredState.parameters.targetDynamicTableWarehouse == 'DEV ENVIRONMENT' %}
+                {% set dynamicTableWarehouse = desiredState.config.warehouseName %}
+            {% else %}
+                {% set dynamicTableWarehouse = desiredState.parameters.targetDynamicTableWarehouse %}
+            {% endif %}
+
+            {# Downstream Option or Lag Specification #}
+            {% if desiredState.config.downstreamOption == true %}
+                {% set dynamicTableLagSpecification = 'DOWNSTREAM' %}
+            {% else %}
+                {% set dynamicTableLagValue = desiredState.config.lagSpecification.get('items') | map(attribute='lagValue') | first %}
+                {% set dynamicTableLagValuePeriod = desiredState.config.lagSpecification.get('items') | map(attribute='lagPeriod') | first %}
+
+                {% set dynamicTableLagSpecification = dynamicTableLagValue ~ ' ' ~ dynamicTableLagValuePeriod %}
+            {% endif %}
+
+            {# Refresh-type option #}
+            {% set dynamicTablerefresh = desiredState.config.refresh_mode %}
+
+            {# Initialize option #}
+            {% set dynamicTableinitialize = desiredState.config.initialize %}
+
+            {# Node description#}
+            {%- if desiredState.node.description | length > 0 %} 
+                {% set dynamicTableComment = "COMMENT = " + "'" + desiredState.node.description | escape + "'" %}
+            {% endif %}
+        
+            {{ stage('Drop ' + currentState.node.materializationType + ' ' + ref_no_link(currentState.node. location.name, currentState.node.name), true, "sql", "drop") }}
+            {% set materialization = dropMaterialization(currentState.node.materializationType) %}
+            DROP {{ materialization }} {{ ref_no_link(currentState.node.location.name, currentState.node.name) }}
+
+            {{ stage('Create Work '+ '{{ desiredState.node.materializationType }}', true, "sql", "create") }}
+            CREATE OR REPLACE {{ keyword }} DYNAMIC TABLE {{ fullyQualifiedTargetDynamicTableName }}
+            {%if desiredState.config.cpygrants%}COPY GRANTS {%endif%}
+            TARGET_LAG = '{{ dynamicTableLagSpecification }}'
+            {% if desiredState.config.advanceWarehouse %}
+                WAREHOUSE = {{ refreshWarehouse }}
+                INITIALIZATION_WAREHOUSE = {{ initializeWarehouse }}
+            {% else %}
+                WAREHOUSE = {{ dynamicTableWarehouse }}
+            {% endif %}
+            REFRESH_MODE   = {{dynamicTablerefresh}}
+            INITIALIZE = {{dynamicTableinitialize}}
+            {% if desiredState.config.immutabilityConstraint
+                and desiredState.config.immutableExpression != '' %}
+                FROZEN WHERE ({{ desiredState.config.immutableExpression }})
+            {% endif %} 
+            {% if desiredState.config.backfill and not desiredState.config.timeTravel %}
+                BACKFILL FROM {{ desiredState.config.backfillSource }}
+            {% elif desiredState.config.backfill and desiredState.config.timeTravel %}
+                BACKFILL FROM {{ desiredState.config.backfillSource }}
+                {{ desiredState.config.timeTraveltype }}
+                (
+                    {{ desiredState.config.timeTravelreference }} => 
+                    {% if desiredState.config.timeTravelreference == 'STATEMENT' %}
+                        '{{desiredState.config.timeTravelvalue}}'
+                    {% else %}
+                        {{ desiredState.config.timeTravelvalue }}
+                    {% endif %}
+                )
+            {% endif %} 
+            {{ dynamicTableComment }}
+            (
+                {% for col in desiredState.columns %}
+                    "{{ col.name }}"{{ col.dataType }}
+                    {%- if col.description | length > 0 %} COMMENT '{{ col.description | escape }}'{% endif %}
+                    {%- if not loop.last -%}, {% endif %}
+                {% endfor %}
+            )
+            AS
+            {% for source in desiredState.sources %}
+                SELECT {% if desiredState.config.selectDistinct %} DISTINCT {% endif %}
+                {% for col in source.columns %}
+                    {{ get_source_transform(col) }} AS "{{ col.name }}"
+                    {%- if not loop.last -%}, {% endif %}
+                {% endfor %}
+
+                {{ source.join }}
+                {% if desiredState.config.groupByAll %} GROUP BY ALL {% endif %}
+                {% if not loop.last %}
+                    {% if desiredState.config.insertStrategy in ['UNION', 'UNION ALL'] %}
+                        {{ desiredState.config.insertStrategy }}
+                    {% endif %}
+                {% endif %}
+            {% endfor %}
+
+            {% if desiredState.config.clusterKey == true %}
+                {{ stage('Apply Table Clustering', true, "sql", "create") }}
+                ALTER TABLE {{ ref_no_link(desiredState.node.location.name, desiredState.node.name) }} {{ nsVariables.finalClusterKey }}
+
+                {{ stage('Resume Recluster Table',true, "sql", "create") }}
+                ALTER TABLE {{ ref_no_link(desiredState.node.location.name, desiredState.node.name) }} RESUME RECLUSTER
+            {%endif%}
+		
+        {% endif %}
+    {% endif %}      
+{% elif currentState != undefined and desiredState == undefined %}
+
+    {# Dynamic Table Name#}
+    {% set targetDynamicTableDatabase = ref_no_link(currentState.node.location.name, currentState.node.name).split('.')[0] %} 
+    {% set targetDynamicTableSchema = ref_no_link(currentState.node.location.name, currentState.node.name).split('.')[1] %} 
+    {% set fullyQualifiedTargetDynamicTableName = ref_no_link(currentState.node.location.name, currentState.node.name) %}
+
+    {{ stage('Drop ' + ref_no_link(currentState.node.location.name, currentState.node.name)) }}
+    {%- set materialization = dropMaterialization(currentState.node.materializationType) %}
+    DROP {{ materialization }} {{ ref_no_link(currentState.node.location.name, currentState.node.name) }}	
+
+{% elif currentState != undefined and desiredState != undefined  and currentState != desiredState %}
+            {# =========================================================
+               Handle undetected metadata changes / default fallback
+               ========================================================= #}
+                {{ stage('Metadata Update-Default') }}
+                select 1=0
+{% endif %}

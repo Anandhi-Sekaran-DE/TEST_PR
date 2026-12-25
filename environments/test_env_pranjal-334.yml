@@ -1,0 +1,14 @@
+fileVersion: 1
+id: "334"
+mappingDefinitions:
+  SRC:
+    database: PRANJAL_DEV
+    schema: SRC_TEST
+  TARGET:
+    database: PRANJAL_DEV
+    schema: TEST_DB
+  TARGET_NEW:
+    database: PRANJAL_DEV
+    schema: TARGET_DB
+name: test_env_pranjal
+type: Environment
