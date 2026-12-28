@@ -9,6 +9,6 @@ mappingDefinitions:
     schema: TEST_DB
   TARGET_NEW:
     database: PRANJAL_DEV
-    schema: ""
+    schema: TARGET_DB
 name: test_env_pranjal
 type: Environment
