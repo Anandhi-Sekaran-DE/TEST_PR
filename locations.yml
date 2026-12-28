@@ -1,6 +1,6 @@
-defaultStorageMapping: TARGET_RENAMED
+defaultStorageMapping: TARGET
 fileVersion: 1
 locations:
   - SRC
   - TARGET_NEW
-  - TARGET_RENAMED
+  - TARGET
