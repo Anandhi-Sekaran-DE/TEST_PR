@@ -7,8 +7,5 @@ mappingDefinitions:
   TARGET_01:
     database: ""
     schema: ""
-  TARGET_02:
-    database: PRANJAL_DEV
-    schema: TEST_DB
 name: test_env_pranjal
 type: Environment

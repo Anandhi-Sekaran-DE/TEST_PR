@@ -7,8 +7,5 @@ mappingDefinitions:
   TARGET_01:
     database: PRANJAL_DEV
     schema: TEST_DB
-  TARGET_02:
-    database: PRANJAL_DEV
-    schema: TARGET_DB
 name: dynamic tables test
 type: Environment
