@@ -1,0 +1,14 @@
+fileVersion: 1
+id: "338"
+mappingDefinitions:
+  SRC:
+    database: PRANJAL_DEV
+    schema: SRC_TEST
+  TARGET_01:
+    database: PRANJAL_DEV
+    schema: TEST_DB
+  TARGET_02:
+    database: PRANJAL_DEV
+    schema: TEST_DB
+name: dynamic tables test
+type: Environment
