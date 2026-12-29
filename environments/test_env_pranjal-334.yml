@@ -4,9 +4,6 @@ mappingDefinitions:
   SRC:
     database: PRANJAL_DEV
     schema: SRC_TEST
-  TARGET_01:
-    database: PRANJAL_DEV
-    schema: TEST_DB
   TARGET_02:
     database: PRANJAL_DEV
     schema: TEST_DB
