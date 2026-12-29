@@ -1,0 +1,123 @@
+fileVersion: 1
+id: fdee2fb7-159e-4a2d-bab1-10df0684f32f
+name: DT_WRK_NATION_NEW_01
+operation:
+  config:
+    advanceWarehouse: false
+    backfill: false
+    backfillSource: ""
+    backfillSourceSchema: ""
+    clusterKey: false
+    clusterKeyConfig:
+      items:
+        - {}
+    clusterKeyConfigExpressions:
+      items:
+        - {}
+    clusterKeyExpressions: false
+    cpygrants: false
+    downstreamOption: false
+    groupByAll: false
+    immutabilityConstraint: false
+    immutableExpression: ""
+    initialize: ON_CREATE
+    initializeWarehouseSize: ""
+    insertStrategy: UNION ALL
+    lagSpecification:
+      items:
+        - lagPeriod: Minutes
+          lagValue: "60"
+    refreshWarehouseSize: ""
+    refresh_mode: AUTO
+    selectDistinct: false
+    timeTravel: false
+    timeTravelreference: ""
+    timeTraveltype: ""
+    timeTravelvalue: ""
+    warehouseName: COMPUTE_WH
+  database: ""
+  deployEnabled: true
+  description: ""
+  isMultisource: false
+  locationName: TARGET_01
+  materializationType: dynamic table
+  metadata:
+    appliedNodeTests: []
+    columns:
+      - appliedColumnTests: {}
+        columnReference:
+          columnCounter: 7b663941-1baa-4874-9392-3d9722a34c89
+          stepCounter: fdee2fb7-159e-4a2d-bab1-10df0684f32f
+        config: {}
+        dataType: NUMBER(38,0)
+        description: ""
+        name: N_NATIONKEY
+        nullable: true
+        sourceColumnReferences:
+          - columnReferences:
+              - columnCounter: 733e815b-4617-4b64-bd54-cf977ab9678c
+                stepCounter: 6157dc82-6b7f-460f-9182-37b6daf27b46
+            transform: ""
+      - appliedColumnTests: {}
+        columnReference:
+          columnCounter: 0ae30859-cfea-439d-b986-e66239129fe9
+          stepCounter: fdee2fb7-159e-4a2d-bab1-10df0684f32f
+        config: {}
+        dataType: VARCHAR(25)
+        description: ""
+        name: N_NAME
+        nullable: true
+        sourceColumnReferences:
+          - columnReferences:
+              - columnCounter: 0d41ac92-c074-403e-95ee-3e75a117ab7f
+                stepCounter: 6157dc82-6b7f-460f-9182-37b6daf27b46
+            transform: ""
+      - appliedColumnTests: {}
+        columnReference:
+          columnCounter: 46e6bfe2-6a4d-44ca-95fe-78af7f279087
+          stepCounter: fdee2fb7-159e-4a2d-bab1-10df0684f32f
+        config: {}
+        dataType: NUMBER(38,0)
+        description: ""
+        name: N_REGIONKEY
+        nullable: true
+        sourceColumnReferences:
+          - columnReferences:
+              - columnCounter: 3db54a5f-9a28-44c9-a32d-995e2fa213b4
+                stepCounter: 6157dc82-6b7f-460f-9182-37b6daf27b46
+            transform: ""
+      - appliedColumnTests: {}
+        columnReference:
+          columnCounter: 0974b41f-e84c-44c0-b1ac-53d34bfb3063
+          stepCounter: fdee2fb7-159e-4a2d-bab1-10df0684f32f
+        config: {}
+        dataType: VARCHAR(152)
+        description: ""
+        name: N_COMMENT
+        nullable: true
+        sourceColumnReferences:
+          - columnReferences:
+              - columnCounter: e0725244-8f05-4c1b-b7fa-5b78124b053b
+                stepCounter: 6157dc82-6b7f-460f-9182-37b6daf27b46
+            transform: ""
+    cteString: ""
+    enabledColumnTestIDs: []
+    sourceMapping:
+      - aliases:
+          NATION: 6157dc82-6b7f-460f-9182-37b6daf27b46
+        customSQL:
+          customSQL: ""
+        dependencies:
+          - locationName: SRC
+            nodeName: NATION
+        join:
+          joinCondition: FROM {{ ref('SRC', 'NATION') }} "NATION"
+        name: DT_WRK_NATION_NEW_01
+        noLinkRefs: []
+  name: DT_WRK_NATION_NEW_01
+  overrideSQL: false
+  schema: ""
+  sqlType: "634"
+  type: sql
+  version: 1
+type: Node
