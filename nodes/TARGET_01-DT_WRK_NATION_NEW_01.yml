@@ -116,6 +116,7 @@ operation:
         noLinkRefs: []
   name: DT_WRK_NATION_NEW_01
   overrideSQL: false
+  description: "dynamic table description"
   schema: ""
   sqlType: "634"
   type: sql
