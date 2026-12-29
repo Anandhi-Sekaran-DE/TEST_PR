@@ -37,7 +37,7 @@ operation:
     warehouseName: COMPUTE_WH
   database: ""
   deployEnabled: true
-  description: ""
+  description: dynamic table
   isMultisource: false
   locationName: TARGET_02
   materializationType: dynamic table
