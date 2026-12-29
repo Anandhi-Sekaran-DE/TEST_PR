@@ -39,7 +39,7 @@ operation:
   deployEnabled: true
   description: ""
   isMultisource: false
-  locationName: TARGET_01
+  locationName: TARGET_02
   materializationType: dynamic table
   metadata:
     appliedNodeTests: []
